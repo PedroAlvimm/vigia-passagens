@@ -1,0 +1,41 @@
+{
+  "rotas": [
+    {
+      "nome": "São Paulo -> Recife (10 a 12/03)",
+      "origem": "GRU",
+      "destino": "REC",
+      "ida": "2027-03-10",
+      "ida_ate": "2027-03-12",
+      "classe": "ECONOMY",
+      "paradas": "ANY",
+      "adultos": 2,
+      "preco_alvo": 1800,
+      "cidade_origem": "São Paulo",
+      "cidade_destino": "Recife"
+    },
+    {
+      "nome": "Campinas -> Recife (10 a 12/03)",
+      "origem": "VCP",
+      "destino": "REC",
+      "ida": "2027-03-10",
+      "ida_ate": "2027-03-12",
+      "classe": "ECONOMY",
+      "paradas": "ANY",
+      "adultos": 2,
+      "preco_alvo": 1800,
+      "cidade_origem": "Campinas",
+      "cidade_destino": "Recife"
+    }
+  ],
+  "alertas": {
+    "queda_minima_percentual": 5,
+    "notificacao_mac": true,
+    "telegram": {
+      "ativo": false,
+      "enviar_resumo": true,
+      "bot_token": "COLE_AQUI_O_TOKEN_DO_BOTFATHER",
+      "destinatarios": []
+    }
+  },
+  "horas_entre_checagens": 3
+}

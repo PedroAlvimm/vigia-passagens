@@ -1,0 +1,14 @@
+# Configuração pessoal (tem o token do bot do Telegram e os IDs dos chats)
+config.json
+
+# Histórico de preços, logs e relatórios gerados
+data/*
+!data/.gitkeep
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store
