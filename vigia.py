@@ -178,7 +178,7 @@ def buscar(r, data_ida):
         seat_type=classes.get(r.get("classe", "ECONOMY"), SeatType.ECONOMY),
         stops=paradas.get(r.get("paradas", "ANY"), MaxStops.ANY),
     )
-    resultados, cod_moeda = search_with_currency(filtros, top_n=5)
+    resultados, cod_moeda = search_with_currency(filtros, top_n=10)
     if not resultados:
         return [], cod_moeda
 
@@ -340,56 +340,115 @@ def cartao(posicao, o, r, cod="BRL"):
             f'<a href="{e(link_google_flights(r, o["data_ida"]))}">Ver no Google Voos</a>')
 
 
-def ranking(cfg, hist, n=3):
-    """Melhores passagens de todas as rotas e dias, sem repetir o mesmo voo."""
-    todas = []
-    for r in cfg.get("rotas", []):
-        reg = hist.get(chave_rota(r)) or {}
-        for ops in ((reg.get("ultima") or {}).get("por_dia") or {}).values():
-            for o in ops:
-                todas.append((o, r))
-    todas.sort(key=lambda t: (t[0]["por_pessoa"], t[0].get("duracao") or 0))
-    escolhidas, vistos = [], set()
-    for o, r in todas:
-        chave = (r["origem"], o["data_ida"], o["sai"])  # mesmo voo de saída = mesma opção
-        if chave in vistos:
-            continue
-        vistos.add(chave)
-        escolhidas.append((o, r))
-        if len(escolhidas) == n:
-            break
-    return escolhidas
+MESES = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho",
+         "agosto", "setembro", "outubro", "novembro", "dezembro"]
+CORES_GRUPO = ["🟦", "🟩", "🟨", "🟪", "🟧"]
+LINHA = "━━━━━━━━━━━━━━━━"
+
+
+def periodo(r):
+    """Datas da rota em texto curto: "03 a 05 de janeiro", "28/12 a 03/01" ou "05 de janeiro"."""
+    ini = date.fromisoformat(r["ida"])
+    fim = date.fromisoformat(r.get("ida_ate") or r["ida"])
+    if fim == ini:
+        texto = f"{ini:%d} de {MESES[ini.month - 1]}"
+    elif (ini.year, ini.month) == (fim.year, fim.month):
+        texto = f"{ini:%d} a {fim:%d} de {MESES[ini.month - 1]}"
+    else:
+        texto = f"{ini:%d/%m} a {fim:%d/%m}"
+    if r.get("volta"):
+        texto += f" · volta {date.fromisoformat(r['volta']):%d/%m}"
+    return texto
+
+
+def opcoes_da_rota(r, hist):
+    """Opções da última checagem da rota, da mais barata para a mais cara, sem repetir o mesmo voo."""
+    reg = hist.get(chave_rota(r)) or {}
+    ops = [o for lista in ((reg.get("ultima") or {}).get("por_dia") or {}).values() for o in lista]
+    ops.sort(key=lambda o: (o["por_pessoa"], o.get("duracao") or 0))
+    vistos, saida = set(), []
+    for o in ops:
+        if (o["data_ida"], o["sai"]) not in vistos:
+            vistos.add((o["data_ida"], o["sai"]))
+            saida.append(o)
+    return saida
+
+
+def valores(o, r):
+    """"R$ 1.722 por pessoa · R$ 3.444 para 2" (só o primeiro quando é 1 passageiro)."""
+    adultos = max(1, int(r.get("adultos", 1)))
+    if adultos == 1:
+        return f"{moeda(o['preco'])}"
+    return f"{moeda(o['por_pessoa'])} por pessoa · {moeda(o['preco'])} para {adultos}"
+
+
+def linha_opcao(marca, o, r):
+    """Duas linhas por passagem: valores (link para o Google Voos) e detalhes do voo."""
+    e = html.escape
+    alvo = r.get("preco_alvo")
+    selo = " ✅" if alvo and o["preco"] <= alvo else ""
+    cia = SITES_CIAS.get(o["cia"], (o["cia_nome"], None))[0]
+    preco = f'<a href="{e(link_google_flights(r, o["data_ida"]))}"><b>{valores(o, r)}</b></a>'
+    return (f"{marca} {preco}{selo}\n"
+            f"      {dia_br(o['data_ida'])} · {o['sai']} · {linha_paradas(o)} · "
+            f"{duracao(o.get('duracao'))} · {e(cia)}")
 
 
 def mensagem_resumo(cfg, hist):
+    """Resumo em blocos: uma mensagem por grupo de datas e, dentro dela, um bloco por rota
+    com as 3 passagens mais baratas. Rotas com as mesmas datas e o mesmo destino formam um grupo.
+    Retorna a lista de mensagens (HTML do Telegram)."""
+    e = html.escape
     rotas = cfg.get("rotas", [])
+    grupos = {}
+    for r in rotas:
+        grupos.setdefault((r["destino"], r["ida"], r.get("ida_ate"), r.get("volta")), []).append(r)
+
+    mensagens = []
+    for n, rotas_grupo in enumerate(grupos.values()):
+        r0 = rotas_grupo[0]
+        titulo = periodo(r0)
+        if len(grupos) > 1:
+            titulo = f"GRUPO {n + 1} · {titulo}"
+        partes = [f"{CORES_GRUPO[n % len(CORES_GRUPO)]} <b>{e(titulo)}</b>\n{LINHA}"]
+        todas = []
+        for r in rotas_grupo:
+            ops = opcoes_da_rota(r, hist)
+            todas += [(o, r) for o in ops]
+            cabeca = f"📍 <b>{e(nome_cidade(r, 'origem').upper())} → {e(nome_cidade(r, 'destino').upper())}</b>"
+            linhas = [linha_opcao(MEDALHAS[i], o, r) for i, o in enumerate(ops[:3])]
+            partes.append("\n".join([cabeca] + (linhas or ["Sem preço nesta checagem."])))
+        todas.sort(key=lambda t: (t[0]["por_pessoa"], t[0].get("duracao") or 0))
+        if todas:
+            fim = [LINHA]
+            o, r = todas[0]
+            fim.append(f"💰 <b>Mais barato:</b> {e(nome_cidade(r, 'origem'))} · {dia_br(o['data_ida'])}\n"
+                       f"      {valores(o, r)}")
+            direto = next(((o, r) for o, r in todas if o["paradas"] == 0), None)
+            if direto:
+                o, r = direto
+                fim.append(f"✈️ <b>Direto mais barato:</b> {e(nome_cidade(r, 'origem'))} · "
+                           f"{dia_br(o['data_ida'])} {o['sai']}\n      {valores(o, r)}")
+            partes.append("\n".join(fim))
+        mensagens.append("\n\n".join(partes))
+
     r0 = rotas[0] if rotas else {}
     adultos = max(1, int(r0.get("adultos", 1)))
+    destinos = {nome_cidade(r, "destino") for r in rotas}
+    topo = "✈️ <b>PASSAGENS" + (f" PARA {e(destinos.pop().upper())}" if len(destinos) == 1 else "") + "</b>\n"
+    topo += (f"{adultos} adulto{'s' if adultos > 1 else ''} · "
+             f"{CLASSES_PT.get(r0.get('classe', 'ECONOMY'), 'Econômica').lower()} · "
+             f"{'ida e volta' if r0.get('volta') else 'só ida'}\n")
     alvo = r0.get("preco_alvo")
-
-    topo = f"✈️ <b>Top 3 passagens</b> · {adultos} adulto{'s' if adultos > 1 else ''}"
     if alvo:
-        topo += f"\n🎯 Meta: {moeda(alvo / adultos)}/pessoa"
-    partes = [topo]
-
-    top = ranking(cfg, hist)
-    if not top:
-        partes.append("Nenhum preço encontrado nesta checagem.")
-    for i, (o, r) in enumerate(top):
-        partes.append(cartao(MEDALHAS[i], o, r))
-
-    # rota que ficou fora do top 3: só uma linha com o melhor preço dela
-    no_top = {r["origem"] for _, r in top}
-    for r in rotas:
-        reg = hist.get(chave_rota(r)) or {}
-        m = (reg.get("ultima") or {}).get("melhor")
-        if m and r["origem"] not in no_top:
-            partes.append(f"ℹ️ {html.escape(nome_cidade(r, 'origem'))}: melhor {moeda(m['por_pessoa'])}/pessoa "
-                          f"({dia_br(m['data_ida'])}, {linha_paradas(m)})")
-
+        topo += f"🎯 Meta: {moeda(alvo / adultos)}/pessoa\n"
+    topo += "Toque no preço para abrir no Google Voos"
+    if not mensagens:
+        return [topo + "\n\nNenhuma rota configurada."]
+    mensagens[0] = topo + "\n\n" + mensagens[0]
     horas = cfg.get("horas_entre_checagens", 3)
-    partes.append(f"<i>{datetime.now():%d/%m %H:%M} · próxima checagem em {horas}h</i>")
-    return "\n\n".join(partes)
+    mensagens[-1] += f"\n\n<i>{datetime.now():%d/%m %H:%M} · próxima checagem em {horas}h</i>"
+    return mensagens
 
 
 def mensagem_alerta(r, reg, motivos, cfg_alertas):
@@ -429,6 +488,9 @@ def checar_rota(r, hist, cfg_alertas):
                 break
             time.sleep(PAUSA_ENTRE_BUSCAS)
         por_dia[d] = opcoes[:OPCOES_POR_DIA]
+        direto = next((o for o in opcoes if o["paradas"] == 0), None)
+        if direto and direto not in por_dia[d]:  # guarda o direto mais barato para o resumo
+            por_dia[d].append(direto)
         chave_ordem = lambda o: (o["preco"], o["duracao"] or 0)  # empate: o voo mais curto
         if opcoes and (melhor is None or chave_ordem(opcoes[0]) < chave_ordem(melhor)):
             melhor, cod_moeda = opcoes[0], moeda_busca
@@ -524,13 +586,14 @@ def configurar_telegram(cfg, hist):
     tg.setdefault("enviar_resumo", True)
     salvar_json(CONFIG, cfg)
     enviar_telegram(token, tg["chat_id"], "✅ <b>Vigia de passagens conectado!</b> Você vai receber os valores aqui.")
-    enviar_telegram(token, tg["chat_id"], mensagem_resumo(cfg, hist))
+    for msg in mensagem_resumo(cfg, hist):
+        enviar_telegram(token, tg["chat_id"], msg)
     print(f"Telegram configurado (chat {tg['chat_id']}). Mensagens enviadas.")
 
 
 def enviar_resumo(cfg, hist):
     tg = cfg.get("alertas", {}).get("telegram") or {}
-    return enviar_para_todos(tg, mensagem_resumo(cfg, hist))
+    return all([enviar_para_todos(tg, msg) for msg in mensagem_resumo(cfg, hist)])
 
 
 def _conversas_recentes(token):
@@ -579,7 +642,8 @@ def gerenciar_pessoas(cfg, hist, adicionar=None, remover=None):
         salvar_json(CONFIG, cfg)
         enviar_telegram(token, adicionar, "✅ <b>Você foi adicionado ao vigia de passagens!</b>\n"
                                           "Vai receber o ranking dos preços e os alertas aqui.")
-        enviar_telegram(token, adicionar, mensagem_resumo(cfg, hist))
+        for msg in mensagem_resumo(cfg, hist):
+            enviar_telegram(token, adicionar, msg)
         print(f"Adicionado: {novos[adicionar]}. Mensagens de boas-vindas enviadas.")
         return
 

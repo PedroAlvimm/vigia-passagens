@@ -43,6 +43,7 @@ timeline
     Telegram : Bot com ranking Top 3 : Várias pessoas recebendo : Links que abrem o Google Voos já na busca certa
     Multiplataforma : Instaladores para Mac, Linux e Windows
     Dez/2026, mudança para o Windows : Google passa a recusar a busca antiga (erro 13) : Atualização para a fli 0.11.1, que lê a página de resultados : Notificação do Windows sem abrir janela do PowerShell
+    Resumo em blocos : Uma mensagem por grupo de datas : Um bloco por origem : Valor por pessoa e total
 ```
 
 ### 4. O problema de dezembro de 2026
@@ -99,7 +100,7 @@ flowchart TB
 | `vigia.py` | Lê a configuração, roda as buscas, decide os alertas, monta as mensagens e envia. Também tem os comandos `--status`, `--configurar-telegram`, `--pessoas` etc. |
 | `search_utils.py` | Ponte com a biblioteca `fli`: busca em reais e devolve os voos num formato estável. |
 | `config.json` | Suas rotas, metas e o token do bot. Fica fora do Git porque tem o token. |
-| `data/historico.json` | Por rota: todas as checagens (até 500), o menor preço já visto, o último alerta e o detalhe da última busca (top 3 de cada dia). |
+| `data/historico.json` | Por rota: todas as checagens (até 500), o menor preço já visto, o último alerta e o detalhe da última busca (top 3 de cada dia e o voo direto mais barato do dia). |
 | `data/vigia.log` | Registro de tudo o que aconteceu, com data e hora. |
 | `data/relatorio.txt` | O mesmo relatório que `--status` mostra. |
 | `instalar-*.sh` / `.ps1` | Cria o ambiente Python, instala as dependências e agenda a tarefa. |
@@ -135,7 +136,7 @@ sequenceDiagram
         end
     end
     V->>V: escreve relatorio.txt
-    V->>T: ✈️ ranking Top 3
+    V->>T: ✈️ resumo em blocos (uma mensagem por grupo de datas)
 ```
 
 ### Quando o vigia avisa
@@ -159,24 +160,31 @@ flowchart TD
 
 ### O que chega no Telegram
 
-Toda checagem manda um resumo. Ele junta todas as rotas e todos os dias, mostra as 3 opções mais baratas (sem repetir o mesmo voo) e acrescenta uma linha para a rota que ficou fora do top 3:
+Toda checagem manda um resumo em blocos. As rotas com as mesmas datas e o mesmo destino formam um grupo, e cada grupo vai numa mensagem. Dentro dela há um bloco por origem com as 3 opções mais baratas (sem repetir o mesmo voo), mostrando o valor por pessoa e o total, e um rodapé com o mais barato e o voo direto mais barato do grupo:
 
 ```
-✈️ Top 3 passagens · 2 adultos
-🎯 Meta: R$ 900/pessoa
+🟦 GRUPO 1 · 10 a 12 de março
+━━━━━━━━━━━━━━━━
 
-🥇 R$ 742/pessoa ✅
-São Paulo → Recife · Qui 11/03
-06:10 → 09:25 · direto · LATAM
-Ver no Google Voos
-
+📍 SÃO PAULO → RECIFE
+🥇 R$ 742 por pessoa · R$ 1.484 para 2
+      Qui 11/03 · 06:10 · direto · 3h15 · LATAM
 🥈 ...
 🥉 ...
 
-ℹ️ Campinas: melhor R$ 968/pessoa (Sex 12/03, direto)
+📍 CAMPINAS → RECIFE
+🥇 R$ 968 por pessoa · R$ 1.936 para 2
+      Sex 12/03 · 07:30 · direto · 3h15 · Azul
+...
+
+━━━━━━━━━━━━━━━━
+💰 Mais barato: São Paulo · Qui 11/03
+      R$ 742 por pessoa · R$ 1.484 para 2
+✈️ Direto mais barato: São Paulo · Qui 11/03 06:10
+      R$ 742 por pessoa · R$ 1.484 para 2
 ```
 
-O link "Ver no Google Voos" é montado pelo próprio `vigia.py`: ele codifica a rota, a data, os passageiros e a classe no parâmetro `tfs` da URL, no mesmo formato que o site usa. Assim, o link abre o Google Voos já na busca certa.
+O preço de cada passagem é um link montado pelo próprio `vigia.py`: ele codifica a rota, a data, os passageiros e a classe no parâmetro `tfs` da URL, no mesmo formato que o site usa. Assim, o link abre o Google Voos já na busca certa.
 
 ### Agendamento em cada sistema
 
