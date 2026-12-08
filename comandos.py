@@ -129,7 +129,12 @@ def entender_pedido(texto, cfg):
 # ---------------------------------------------------------------- buscar e montar a mensagem
 
 def cabe(o, r):
-    """O voo respeita o orçamento (`orcamento`, total) e a duração máxima (`duracao_maxima`, em minutos) da rota?"""
+    """O voo respeita o orçamento (`orcamento`, total) e a duração máxima (`duracao_maxima`, em minutos) da rota?
+
+    Conexão por conta própria nunca serve: se o primeiro voo atrasar, a pessoa pode perder o segundo.
+    """
+    if o.get("conta_propria"):
+        return False
     if r.get("orcamento") and o["preco"] > r["orcamento"]:
         return False
     limite = r.get("duracao_maxima")
