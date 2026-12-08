@@ -34,6 +34,8 @@ RECORDES = os.path.join(vigia.DADOS, "recordes.json")  # menor preço já visto 
 QUEDA_MINIMA = 10        # reais no total: diferença menor que isso não vira aviso
 FALHAS_PARA_AVISAR = 3   # varreduras seguidas sem nenhum preço
 PARADAS_NOVAS = 1        # passagem nova com mais paradas que isso não vira aviso
+MANHA = range(7, 12)     # horas em que o resumo da manhã pode sair (uma vez por dia)
+AVISO_COMPRA = "⚠️ Confira a bagagem e o valor final antes de pagar."
 HORAS_SUMIDA = 12        # passagem que some por esse tempo e volta conta como nova
 
 AJUDA = ("✈️ <b>Como pedir uma busca</b>\n\n"
@@ -127,7 +129,9 @@ def entender_pedido(texto, cfg):
 # ---------------------------------------------------------------- buscar e montar a mensagem
 
 def cabe(o, r):
-    """O voo respeita a duração máxima da rota (`duracao_maxima`, em minutos)?"""
+    """O voo respeita o orçamento (`orcamento`, total) e a duração máxima (`duracao_maxima`, em minutos) da rota?"""
+    if r.get("orcamento") and o["preco"] > r["orcamento"]:
+        return False
     limite = r.get("duracao_maxima")
     return not limite or not o.get("duracao") or o["duracao"] <= limite
 
@@ -158,43 +162,97 @@ def buscar_tudo(rotas, datas):
 
 
 def preco_link(o, r, texto):
-    link = vigia.link_google_flights(r, o["data_ida"]) + "&tfu=EgoIABAAGAAgAigB"  # aba "Menores preços"
+    link = o.get("link") or vigia.link_google_flights(r, o["data_ida"]) + "&tfu=EgoIABAAGAAgAigB"  # aba "Menores preços"
     return f'<a href="{html.escape(link)}">{texto}</a>'
+
+
+def horario(o):
+    n = o.get("dias_depois")
+    return f"{o['sai']} → {o['chega']}" + (f" (+{n} dia{'s' if n > 1 else ''})" if n else "")
+
+
+def detalhes(o):
+    cia = {"G3": "Gol"}.get(o["cia"]) or vigia.SITES_CIAS.get(o["cia"], (o["cia_nome"], None))[0]
+    return [f"      {vigia.dia_br(o['data_ida'])} · {horario(o)}",
+            f"      {vigia.linha_paradas(o)} · {vigia.duracao(o.get('duracao'))} · {html.escape(cia)}"]
 
 
 def bloco(titulo, o, r):
     e = html.escape
-    mais1 = " (+1 dia)" if o.get("dias_depois") == 1 else f" (+{o['dias_depois']} dias)" if o.get("dias_depois") else ""
-    cia = vigia.SITES_CIAS.get(o["cia"], (o["cia_nome"], None))[0]
-    return (f"{vigia.SEPARADOR}\n<b>{titulo}</b>\n"
-            f"📍 {e(vigia.nome_cidade(r, 'origem'))} → {e(vigia.nome_cidade(r, 'destino'))}\n"
-            f"{preco_link(o, r, '<b>' + vigia.valores(o, r) + '</b>')}\n"
-            f"      {vigia.dia_br(o['data_ida'])} · {o['sai']} → {o['chega']}{mais1}\n"
-            f"      {vigia.linha_paradas(o)} · {vigia.duracao(o.get('duracao'))} · {e(cia)}")
+    return "\n".join([f"{vigia.SEPARADOR}\n<b>{titulo}</b>",
+                      f"📍 {e(vigia.nome_cidade(r, 'origem'))} → {e(vigia.nome_cidade(r, 'destino'))}",
+                      preco_link(o, r, f"<b>{vigia.valores(o, r)}</b>"), *detalhes(o)])
+
+
+def datas_texto(datas):
+    """"02, 03 e 04 de janeiro"; com meses diferentes, "31/12 e 01/01"."""
+    mesmo_mes = len({(d.year, d.month) for d in datas}) == 1
+    dias = [f"{d:%d}" if mesmo_mes else f"{d:%d/%m}" for d in datas]
+    texto = dias[0] if len(dias) == 1 else f"{', '.join(dias[:-1])} e {dias[-1]}"
+    return texto + (f" de {vigia.MESES[datas[0].month - 1]}" if mesmo_mes else "")
+
+
+def resumo_viagem(rotas, datas):
+    """"02, 03 e 04 de janeiro · 2 adultos · até 10h30"."""
+    r0 = rotas[0]
+    adultos = max(1, int(r0.get("adultos", 1)))
+    return (f"{datas_texto(datas)} · {adultos} adulto{'s' if adultos > 1 else ''} · "
+            f"{'ida e volta' if r0.get('volta') else 'só ida'}"
+            + (f" · até {vigia.duracao(r0['duracao_maxima'])}" if r0.get("duracao_maxima") else ""))
+
+
+def passagem(o, r, *extras):
+    """Cidade, preço com link e detalhes do voo; cada extra vira mais uma linha."""
+    e = html.escape
+    linhas = [f"📍 <b>{e(vigia.nome_cidade(r, 'origem').upper())} → {e(vigia.nome_cidade(r, 'destino').upper())}</b>",
+              preco_link(o, r, f"<b>{vigia.valores(o, r)}</b>"), *detalhes(o)]
+    return "\n".join(linhas + [f"      {x}" for x in extras if x])
+
+
+def secao(titulo, *passagens):
+    return f"<b>{titulo}</b>\n\n{vigia.LINHA}\n" + "\n\n".join(passagens)
+
+
+def saldo(o, r):
+    """Quanto sobra ou falta para o orçamento (total) da rota."""
+    if not r.get("orcamento"):
+        return ""
+    dif = r["orcamento"] - o["preco"]
+    return f"Sobram {vigia.moeda(dif)}" if dif >= 0 else f"Passa {vigia.moeda(-dif)} do orçamento"
+
+
+def mesmo_preco(o, r, achados):
+    """Outro horário da mesma cidade e do mesmo dia pelo mesmo preço."""
+    for p, q in achados:
+        if (q["origem"], p["data_ida"], p["preco"]) == (r["origem"], o["data_ida"], o["preco"]) and p["sai"] != o["sai"]:
+            return f"Mesmo preço: {horario(p)}"
+    return ""
+
+
+def direto_mais_barato(achados):
+    return next((t for t in achados if t[0]["paradas"] == 0), None)
 
 
 def montar_mensagem(rotas, datas, achados, falhas):
     e = html.escape
     r0 = rotas[0]
     adultos = max(1, int(r0.get("adultos", 1)))
-    dias = [f"{d:%d/%m}" for d in datas]
-    partes = [f"🔎 <b>MENOR PREÇO PARA {e(vigia.nome_cidade(r0, 'destino').upper())}</b>\n"
-              f"{' · '.join(dias)}\n"
-              f"{adultos} adulto{'s' if adultos > 1 else ''} · {'ida e volta' if r0.get('volta') else 'só ida'}"
-              + (f" · até {vigia.duracao(r0['duracao_maxima'])} de viagem" if r0.get("duracao_maxima") else "")]
+    topo = (f"🔎 <b>MENOR PREÇO PARA {e(vigia.nome_cidade(r0, 'destino').upper())}</b>\n{resumo_viagem(rotas, datas)}")
     if not achados:
-        return partes[0] + "\n\n⚠️ O Google Voos não devolveu nenhum preço agora. Tente de novo em alguns minutos."
+        if len(falhas) < len(rotas) * len(datas):
+            return topo + "\n\n" + (f"Nada até {vigia.moeda(r0['orcamento'])} por enquanto." if r0.get("orcamento")
+                                    else "Só achei voos longos demais.")
+        return topo + "\n\n⚠️ O Google Voos não devolveu nenhum preço agora. Tente de novo em alguns minutos."
+    partes = [topo + "\nToque no preço para abrir no Google Voos"]
 
-    melhor = achados[0]
-    direto = next((t for t in achados if t[0]["paradas"] == 0), None)
-    if direto and direto[0] is melhor[0]:
-        partes.append(bloco("🏆 MAIS BARATO, E É DIRETO", *melhor))
-    else:
-        partes.append(bloco("🏆 MAIS BARATO", *melhor))
-        if direto:
-            partes.append(bloco("✈️ DIRETO MAIS BARATO", *direto))
+    melhor, direto = achados[0], direto_mais_barato(achados)
+    e_direto = melhor[0]["paradas"] == 0
+    partes.append(secao("🏆 MAIS BARATO, E É DIRETO" if e_direto else "🏆 MAIS BARATO",
+                        passagem(*melhor, mesmo_preco(*melhor, achados), saldo(*melhor))))
+    if direto and not e_direto:
+        partes.append(secao("✈️ DIRETO MAIS BARATO", passagem(*direto, saldo(*direto))))
 
-    linhas = [f"{vigia.SEPARADOR}\n<b>📊 {'TOTAL PARA ' + str(adultos) if adultos > 1 else 'PREÇO'}, POR DIA</b>"]
+    linhas = []
     for d in datas:
         linhas.append(f"<b>{vigia.dia_br(d.isoformat())}</b>")
         vistas = set()
@@ -210,10 +268,81 @@ def montar_mensagem(rotas, datas, achados, falhas):
                 linhas.append(f"      {e(vigia.nome_cidade(r, 'origem'))}: sem preço agora")
         for r in rotas:
             if vigia.nome_cidade(r, "origem") not in vistas:
-                linhas.append(f"      {e(vigia.nome_cidade(r, 'origem'))}: só voos longos demais")
-    partes.append("\n".join(linhas))
-    partes.append("💡 Toque no preço e veja a aba <b>Menores preços</b>: agências às vezes vendem mais barato.\n"
+                linhas.append(f"      {e(vigia.nome_cidade(r, 'origem'))}: " + (f"nada até {vigia.moeda(r['orcamento'])}" if r.get("orcamento")
+                                                                                  else "só voos longos demais"))
+    partes.append(secao(f"📊 {'MENOR TOTAL PARA ' + str(adultos) if adultos > 1 else 'MENOR PREÇO'}, POR DIA", "\n".join(linhas)))
+    partes.append(f"{AVISO_COMPRA}\n\n<i>Buscado em {datetime.now():%d/%m %H:%M}</i>")
+    return "\n\n".join(partes)
+
+
+def montar_orcamento(rotas, datas, achados):
+    """O que cabe no orçamento: a mais barata de cada cidade e o voo direto."""
+    limite = rotas[0]["orcamento"]
+    e = html.escape
+    por_cidade = {}
+    for o, r in achados:
+        por_cidade.setdefault(r["origem"], (o, r))
+    cabem = list(por_cidade.values())  # a busca já descarta o que passa do orçamento
+    partes = [f"🔎 <b>{e(vigia.nome_cidade(rotas[0], 'destino').upper())} ATÉ {vigia.moeda(limite)}</b>\n"
+              f"{resumo_viagem(rotas, datas)}\nToque no preço para abrir no Google Voos"]
+    if cabem:
+        partes.append(secao("✅ CABE NO ORÇAMENTO", *(passagem(*t, saldo(*t)) for t in cabem)))
+    else:
+        partes.append("Nada dentro do orçamento por enquanto.")
+    direto = direto_mais_barato(achados)
+    if direto and all(direto[0] is not o for o, _ in por_cidade.values()):
+        partes.append(secao("✈️ DIRETO MAIS BARATO", passagem(*direto, saldo(*direto))))
+    partes.append(f"🔔 Agora só aviso se ficar mais barato que o já visto ou se aparecer passagem nova até {vigia.moeda(limite)}.\n\n"
                   f"<i>Buscado em {datetime.now():%d/%m %H:%M}</i>")
+    return "\n\n".join(partes)
+
+
+def fotografia(achados):
+    """Os preços de agora, para comparar no resumo da manhã."""
+    direto = direto_mais_barato(achados)
+    return {"quando": datetime.now().isoformat(timespec="minutes"), "melhor": achados[0][0]["preco"],
+            "direto": direto[0]["preco"] if direto else None}
+
+
+def montar_manha(rotas, datas, achados, antes):
+    e = html.escape
+
+    def mudanca(preco, chave):
+        velho = antes.get(chave)
+        if velho is None:
+            return ""
+        if abs(preco - velho) < QUEDA_MINIMA:
+            return " (igual)"
+        return f" {'⬇️ caiu' if preco < velho else '⬆️ subiu'} {vigia.moeda(abs(preco - velho))}"
+
+    melhor, direto = achados[0], direto_mais_barato(achados)
+    topo = (f"☀️ <b>PREÇOS DE HOJE CEDO</b>\n{e(vigia.nome_cidade(rotas[0], 'destino'))} · {resumo_viagem(rotas, datas)}")
+    if antes:
+        caiu = [k for k, t in (("melhor", melhor), ("direto", direto))
+                if t and antes.get(k) is not None and t[0]["preco"] <= antes[k] - QUEDA_MINIMA]
+        topo += (f"\nDesde {datetime.fromisoformat(antes['quando']):%d/%m %H:%M}, "
+                 + ("ficou mais barato! ⬇️" if caiu else "nada ficou mais barato."))
+    partes = [topo, secao("🏆 MAIS BARATO" + mudanca(melhor[0]["preco"], "melhor"), passagem(*melhor))]
+    if direto and direto[0] is not melhor[0]:
+        partes.append(secao("✈️ DIRETO MAIS BARATO" + mudanca(direto[0]["preco"], "direto"), passagem(*direto)))
+    usadas = {melhor[1]["origem"]} | ({direto[1]["origem"]} if direto else set())
+    outra = next((t for t in achados if t[1]["origem"] not in usadas), None)
+    if outra:
+        partes.append(secao("➕ OUTRA OPÇÃO", passagem(*outra)))
+    partes.append(f"<i>Buscado em {datetime.now():%d/%m %H:%M}</i>")
+    return "\n\n".join(partes)
+
+
+def montar_direto(rotas, datas, achados, queda):
+    """Aviso de quando só o voo direto ficou mais barato."""
+    _, _, o, r, antes = queda
+    partes = [f"🔔 <b>O VOO DIRETO CAIU!</b>\n{html.escape(vigia.nome_cidade(r, 'destino'))} · {resumo_viagem(rotas, datas)}\n"
+              "Toque no preço para abrir no Google Voos",
+              secao("✈️ DIRETO MAIS BARATO ⬇️",
+                    passagem(o, r, f"Antes: {vigia.moeda(antes)} · caiu {vigia.moeda(antes - o['preco'])}"))]
+    if achados[0][0] is not o:
+        partes.append(secao("🏆 MAIS BARATO", passagem(*achados[0])))
+    partes.append(f"{AVISO_COMPRA}\n\n<i>Buscado em {datetime.now():%d/%m %H:%M}</i>")
     return "\n\n".join(partes)
 
 
@@ -306,10 +435,15 @@ def vigiar(cfg):
         vigia.log(f"Varredura: {erro}")
         return
     tg = cfg.get("alertas", {}).get("telegram") or {}
-    achados, _ = buscar_tudo(rotas, datas)
+    achados, falhas = buscar_tudo(rotas, datas)
     estado = vigia.ler_json(RECORDES, None) or {"recordes": dict(cfg.get("recordes_iniciais") or {})}
     recordes = estado.setdefault("recordes", {})
 
+    if not achados and len(falhas) < len(rotas) * len(datas):  # o Google respondeu, mas nada serve
+        estado["falhas"], estado["ultima"] = 0, f"{datetime.now():%Y-%m-%d %H:%M}"
+        vigia.salvar_json(RECORDES, estado)
+        vigia.log("Varredura: nenhuma passagem dentro do limite")
+        return
     if not achados:
         estado["falhas"] = estado.get("falhas", 0) + 1
         vigia.log(f"Varredura sem nenhum preço ({estado['falhas']} seguida(s))")
@@ -322,11 +456,35 @@ def vigiar(cfg):
     estado["falhas"] = 0
     lista, vistos = quedas(achados, datas, recordes), estado.setdefault("vistos", {})
     lista_novas = novas(achados, vistos)
-    # sem envio, nada é anotado e o aviso sai na próxima
-    if (lista or lista_novas) and vigia.enviar_para_todos(tg, montar_aviso(lista, lista_novas)):
-        for chave, _, o, _, _ in lista:
-            recordes[chave] = o["preco"]
-        anotar_vistas(lista_novas, vistos)
+    agora = datetime.now()
+
+    # viagem ou orçamento mudou: manda o quadro do orçamento, que já mostra o que existe hoje
+    viagem = "|".join(sorted(f"{r['origem']}-{r['destino']}-{r.get('orcamento')}-{r.get('duracao_maxima')}-{r.get('adultos', 1)}"
+                             for r in rotas) + [d.isoformat() for d in datas])
+    mudou = estado.get("viagem") != viagem
+    if mudou:
+        inicial = (montar_orcamento(rotas, datas, achados) if rotas[0].get("orcamento")
+                   else montar_mensagem(rotas, datas, achados, falhas))
+        if vigia.enviar_para_todos(tg, inicial):
+            estado["viagem"], estado["manha"], estado["foto"] = viagem, f"{agora:%Y-%m-%d}", fotografia(achados)
+            for chave, _, o, _, _ in lista:
+                recordes[chave] = o["preco"]
+            anotar_vistas(lista_novas, vistos)
+    elif lista or lista_novas:
+        so_direto = not lista_novas and len(lista) == 1 and lista[0][1] == "Voo direto"
+        aviso = montar_direto(rotas, datas, achados, lista[0]) if so_direto else montar_aviso(lista, lista_novas)
+        # sem envio, nada é anotado e o aviso sai na próxima
+        if vigia.enviar_para_todos(tg, aviso):
+            for chave, _, o, _, _ in lista:
+                recordes[chave] = o["preco"]
+            anotar_vistas(lista_novas, vistos)
+
+    hoje = f"{agora:%Y-%m-%d}"
+    if not mudou and agora.hour in MANHA and estado.get("manha") != hoje:
+        if vigia.enviar_para_todos(tg, montar_manha(rotas, datas, achados, estado.get("foto") or {})):
+            estado["manha"] = hoje
+    if agora.hour >= MANHA.start and estado.get("manha") == hoje or agora.hour >= MANHA.stop:
+        estado["foto"] = fotografia(achados)  # de madrugada não muda: a manhã compara com a noite anterior
     estado["ultima"] = f"{datetime.now():%Y-%m-%d %H:%M}"
     vigia.salvar_json(RECORDES, estado)
     vigia.log(f"Varredura: menor {vigia.moeda(achados[0][0]['preco'])}, {len(lista)} queda(s), {len(lista_novas)} nova(s)")
@@ -346,7 +504,7 @@ def agencias(cfg, linhas, enviar):
     """Compara preços lidos no navegador (que incluem agências) com os recordes e com as passagens já avisadas.
 
     Cada linha: origem, data (AAAA-MM-DD), preco (total), sai, chega, dias_depois, paradas, minutos, cia e,
-    se confirmado, vende. Sem `enviar` só mostra o que merece aviso, para conferir antes.
+    se confirmado, vende e link (sem link, o preço abre no Google Voos). Sem `enviar` só mostra o que merece aviso, para conferir antes.
     """
     rotas, datas = entender_pedido("", cfg)
     por_origem = {r["origem"]: r for r in rotas}
@@ -362,7 +520,7 @@ def agencias(cfg, linhas, enviar):
                          "data_ida": x["data"], "cia": "", "cia_nome": x.get("cia") or "?",
                          "sai": x["sai"], "chega": x["chega"], "dias_depois": int(x.get("dias_depois") or 0),
                          "paradas": int(x["paradas"]), "escalas": [], "duracao": x.get("minutos"),
-                         "vende": x.get("vende")}, {**r, "ida": x["data"]}))
+                         "vende": x.get("vende"), "link": x.get("link")}, {**r, "ida": x["data"]}))
     achados = [t for t in achados if cabe(*t)]
     achados.sort(key=lambda t: (t[0]["preco"], t[0].get("duracao") or 0))
 
