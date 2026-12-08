@@ -1,0 +1,106 @@
+# Varredura na nuvem: procura passagens a cada 30 minutos e avisa no Telegram quando acha preço menor.
+# As rotas e o token do bot vêm do segredo CONFIG_JSON (o conteúdo do config.json).
+# O registro de um repositório público é público: por isso a saída do programa não aparece
+# e os recordes são guardados criptografados.
+name: Varredura
+
+on:
+  schedule:
+    - cron: "13,43 * * * *"
+  workflow_dispatch:
+  push:
+    paths: [".github/workflows/varredura.yml", "requirements.txt", "search_utils.py"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: varredura-${{ github.event_name == 'push' && 'teste' || 'real' }}
+
+env:
+  TZ: America/Recife
+
+jobs:
+  # A cada mudança na busca: confere, com as rotas de exemplo, se o Google responde aos servidores do GitHub.
+  teste:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -q -r requirements.txt
+      - name: Busca de exemplo
+        run: |
+          cp config.exemplo.json config.json
+          python comandos.py rodar | tee saida.txt
+          grep -q "MAIS BARATO" saida.txt
+
+  varredura:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Configuração
+        id: config
+        env:
+          CONFIG_JSON: ${{ secrets.CONFIG_JSON }}
+        run: |
+          if [ -z "$CONFIG_JSON" ]; then
+            echo "::notice::Falta o segredo CONFIG_JSON; nada a fazer."
+            exit 0
+          fi
+          printf '%s' "$CONFIG_JSON" > config.json
+          if ! jq -e .rotas config.json > /dev/null 2>&1; then
+            echo "::error::O segredo CONFIG_JSON não é um config.json válido."
+            exit 1
+          fi
+          echo "pronto=sim" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v7
+        if: steps.config.outputs.pronto
+        with:
+          python-version: "3.13"
+          cache: pip
+      - if: steps.config.outputs.pronto
+        run: pip install -q -r requirements.txt
+      - uses: actions/cache/restore@v6
+        if: steps.config.outputs.pronto
+        with:
+          path: recordes.enc
+          key: recordes-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: recordes-
+      - name: Varredura
+        if: steps.config.outputs.pronto
+        run: |
+          CHAVE=$(jq -r .alertas.telegram.bot_token config.json)
+          export CHAVE
+          cifrar() { openssl enc -aes-256-cbc -pbkdf2 -pass env:CHAVE "$@"; }
+          mkdir -p data
+          if [ -f recordes.enc ] && ! cifrar -d -in recordes.enc -out data/recordes.json 2> /dev/null; then
+            echo "::warning::Não consegui abrir os recordes; começando de novo."
+            rm -f data/recordes.json
+          fi
+
+          codigo=0
+          python comandos.py vigiar > saida.txt 2>&1 || codigo=$?
+          if [ -f data/recordes.json ]; then cifrar -in data/recordes.json -out recordes.enc; fi
+
+          if grep -q "Falha ao enviar Telegram" saida.txt; then echo "::warning::O Telegram recusou uma mensagem."; fi
+          if [ "$codigo" -ne 0 ]; then
+            echo "::error::A varredura parou: $(grep -oE '^[A-Za-z_.]+(Error|Exception)' saida.txt | tail -1)"
+            exit "$codigo"
+          fi
+          if grep -q "Varredura: menor" saida.txt; then echo "Busca feita."; else echo "::warning::Nenhum preço desta vez."; fi
+      - uses: actions/cache/save@v6
+        if: steps.config.outputs.pronto && hashFiles('recordes.enc') != ''
+        with:
+          path: recordes.enc
+          key: recordes-${{ github.run_id }}-${{ github.run_attempt }}

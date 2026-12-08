@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+"""Busca sob demanda: pelo terminal ou mandando /rodar para o bot do Telegram.
+
+Uso:
+    python comandos.py rodar 06 07 08            # busca e mostra no terminal
+    python comandos.py rodar 06 07 08 --enviar   # busca e também manda para o Telegram
+    python comandos.py ouvir                     # fica esperando os comandos do Telegram
+    python comandos.py agencias [--enviar] < precos.json   # compara preços lidos no navegador com o recorde
+    python comandos.py vigiar                    # uma varredura: avisa só se achar preço menor que o recorde
+
+As cidades, os passageiros e o destino vêm do config.json. Sem dias, usa as datas das rotas.
+Só quem está cadastrado no config.json consegue dar comandos ao bot.
+"""
+
+import argparse
+import html
+import json
+import os
+import re
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import date, datetime, timedelta
+
+import vigia
+
+MAX_DIAS = 7             # limite por pedido, para o Google não bloquear
+VALIDADE_PEDIDO = 120    # segundos: pedidos mais velhos que isso, ao ligar, são ignorados
+RECORDES = os.path.join(vigia.DADOS, "recordes.json")  # menor preço já visto por dia e o menor direto
+QUEDA_MINIMA = 10        # reais no total: diferença menor que isso não vira aviso
+FALHAS_PARA_AVISAR = 3   # varreduras seguidas sem nenhum preço
+
+AJUDA = ("✈️ <b>Como pedir uma busca</b>\n\n"
+         "/rodar\n      todas as datas configuradas\n"
+         "/rodar 06 07 08\n      só esses dias\n"
+         "/rodar 06 a 08\n      um intervalo\n"
+         "/rodar 10/02\n      outro mês\n"
+         "/rodar natal 07\n      só uma cidade")
+
+
+# ---------------------------------------------------------------- entender o pedido
+
+def simplificar(texto):
+    """Minúsculas e sem acento."""
+    return "".join(c for c in unicodedata.normalize("NFD", texto.lower()) if not unicodedata.combining(c))
+
+
+def entender_datas(texto, base, hoje=None):
+    """Lista de datas do pedido. `base` dá o mês e o ano quando só o dia é informado.
+
+    Aceita "06 07 08", "6, 7 e 8", "06 a 08", "06/01", "06 a 08/01", "6 de janeiro", "10/02/2027".
+    Levanta ValueError (com mensagem para o usuário) se a data não existe ou já passou.
+    """
+    hoje = hoje or date.today()
+    texto = re.sub(r"\b\d+\s*(adultos?|pessoas?|passageiros?)\b", " ", simplificar(texto))
+    for n, mes in enumerate(vigia.MESES, 1):
+        texto = re.sub(rf"(\d)\s*(?:de\s+)?{simplificar(mes)}\b(?:\s+de\s+(\d{{4}}))?",
+                       lambda m, n=n: f"{m[1]}/{n}" + (f"/{m[2]}" if m[2] else ""), texto)
+
+    achados = list(re.finditer(r"(?<!\d)(\d{1,2})(?:/(\d{1,2})(?:/(\d{4}|\d{2}))?)?(?![\d/])", texto))
+    if re.search(r"\d", texto) and not achados:
+        raise ValueError("Não entendi as datas. Exemplo: 06 07 08")
+
+    datas, mes, ano = [], None, None
+    for m in reversed(achados):  # de trás para a frente: em "06 a 08/01", o 06 herda o mês do 08
+        if m[2]:
+            mes = int(m[2])
+            ano = int(m[3]) + (2000 if len(m[3]) == 2 else 0) if m[3] else None
+        try:
+            if mes is None:
+                d = date(base.year, base.month, int(m[1]))
+            elif ano:
+                d = date(ano, mes, int(m[1]))
+            else:
+                d = date(hoje.year, mes, int(m[1]))
+                if d < hoje:
+                    d = date(hoje.year + 1, mes, int(m[1]))
+        except ValueError:
+            raise ValueError(f"A data {m[0]} não existe.") from None
+        if d < hoje:
+            raise ValueError(f"O dia {d:%d/%m/%Y} já passou.")
+        datas.insert(0, d)
+
+    todas = set(datas)
+    for i in range(len(achados) - 1):
+        if re.fullmatch(r"\s*(a|ate|-)\s*", texto[achados[i].end():achados[i + 1].start()]):
+            ini, fim = datas[i], datas[i + 1]
+            if fim < ini:
+                raise ValueError(f"O intervalo {ini:%d/%m} a {fim:%d/%m} está invertido.")
+            if (fim - ini).days >= MAX_DIAS:
+                raise ValueError(f"Peça no máximo {MAX_DIAS} dias por vez.")
+            todas |= {ini + timedelta(days=n) for n in range((fim - ini).days + 1)}
+    if len(todas) > MAX_DIAS:
+        raise ValueError(f"Peça no máximo {MAX_DIAS} dias por vez.")
+    return sorted(todas)
+
+
+def entender_pedido(texto, cfg):
+    """(rotas, datas) do pedido; rotas sem repetir a mesma origem por causa das datas."""
+    rotas = {}
+    for r in cfg.get("rotas", []):
+        base = {k: v for k, v in r.items() if k not in ("nome", "ida_ate", "preco_alvo")}
+        rotas.setdefault(tuple(sorted((k, v) for k, v in base.items() if k != "ida")), base)
+    rotas = list(rotas.values())
+    if not rotas:
+        raise ValueError("Nenhuma rota no config.json.")
+
+    limpo = simplificar(texto)
+    escolhidas = [r for r in rotas
+                  if re.search(rf"\b{re.escape(simplificar(vigia.nome_cidade(r, 'origem')))}\b", limpo)
+                  or re.search(rf"\b{r['origem'].lower()}\b", limpo)]
+
+    datas = entender_datas(texto, date.fromisoformat(cfg["rotas"][0]["ida"]))
+    if not datas:
+        datas = sorted({date.fromisoformat(d) for r in cfg["rotas"] for d in vigia.datas_ida(r)})[:MAX_DIAS]
+    if not datas:
+        raise ValueError("As datas do config.json já passaram. Diga os dias, por exemplo: 06 07 08")
+    return escolhidas or rotas, datas
+
+
+# ---------------------------------------------------------------- buscar e montar a mensagem
+
+def cabe(o, r):
+    """O voo respeita a duração máxima da rota (`duracao_maxima`, em minutos)?"""
+    limite = r.get("duracao_maxima")
+    return not limite or not o.get("duracao") or o["duracao"] <= limite
+
+
+def buscar_tudo(rotas, datas):
+    """(lista de (opção, rota), lista de (rota, data) sem resposta)."""
+    achados, falhas = [], []
+    for n, (r, d) in enumerate([(r, d) for r in rotas for d in datas]):
+        if n:
+            time.sleep(vigia.PAUSA_ENTRE_BUSCAS)
+        rota, ops = {**r, "ida": d.isoformat()}, []
+        for tentativa in range(2):
+            try:
+                ops, cod_moeda = vigia.buscar(rota, d.isoformat())
+                if ops and cod_moeda != "BRL":  # fora do Brasil o Google pode responder em outra moeda
+                    vigia.log(f"Comando: preços em {cod_moeda}, ignorados")
+                    ops = []
+            except Exception as e:
+                vigia.log(f"Comando: {r['origem']} {d}: erro na busca: {type(e).__name__}")
+            if ops:
+                break
+            time.sleep(vigia.PAUSA_ENTRE_BUSCAS)
+        achados += [(o, rota) for o in ops if cabe(o, rota)]
+        if not ops:
+            falhas.append((rota, d))
+    achados.sort(key=lambda t: (t[0]["preco"], t[0].get("duracao") or 0))
+    return achados, falhas
+
+
+def preco_link(o, r, texto):
+    link = vigia.link_google_flights(r, o["data_ida"]) + "&tfu=EgoIABAAGAAgAigB"  # aba "Menores preços"
+    return f'<a href="{html.escape(link)}">{texto}</a>'
+
+
+def bloco(titulo, o, r):
+    e = html.escape
+    mais1 = " (+1 dia)" if o.get("dias_depois") == 1 else f" (+{o['dias_depois']} dias)" if o.get("dias_depois") else ""
+    cia = vigia.SITES_CIAS.get(o["cia"], (o["cia_nome"], None))[0]
+    return (f"{vigia.SEPARADOR}\n<b>{titulo}</b>\n"
+            f"📍 {e(vigia.nome_cidade(r, 'origem'))} → {e(vigia.nome_cidade(r, 'destino'))}\n"
+            f"{preco_link(o, r, '<b>' + vigia.valores(o, r) + '</b>')}\n"
+            f"      {vigia.dia_br(o['data_ida'])} · {o['sai']} → {o['chega']}{mais1}\n"
+            f"      {vigia.linha_paradas(o)} · {vigia.duracao(o.get('duracao'))} · {e(cia)}")
+
+
+def montar_mensagem(rotas, datas, achados, falhas):
+    e = html.escape
+    r0 = rotas[0]
+    adultos = max(1, int(r0.get("adultos", 1)))
+    dias = [f"{d:%d/%m}" for d in datas]
+    partes = [f"🔎 <b>MENOR PREÇO PARA {e(vigia.nome_cidade(r0, 'destino').upper())}</b>\n"
+              f"{' · '.join(dias)}\n"
+              f"{adultos} adulto{'s' if adultos > 1 else ''} · {'ida e volta' if r0.get('volta') else 'só ida'}"
+              + (f" · até {vigia.duracao(r0['duracao_maxima'])} de viagem" if r0.get("duracao_maxima") else "")]
+    if not achados:
+        return partes[0] + "\n\n⚠️ O Google Voos não devolveu nenhum preço agora. Tente de novo em alguns minutos."
+
+    melhor = achados[0]
+    direto = next((t for t in achados if t[0]["paradas"] == 0), None)
+    if direto and direto[0] is melhor[0]:
+        partes.append(bloco("🏆 MAIS BARATO, E É DIRETO", *melhor))
+    else:
+        partes.append(bloco("🏆 MAIS BARATO", *melhor))
+        if direto:
+            partes.append(bloco("✈️ DIRETO MAIS BARATO", *direto))
+
+    linhas = [f"{vigia.SEPARADOR}\n<b>📊 {'TOTAL PARA ' + str(adultos) if adultos > 1 else 'PREÇO'}, POR DIA</b>"]
+    for d in datas:
+        linhas.append(f"<b>{vigia.dia_br(d.isoformat())}</b>")
+        vistas = set()
+        for o, r in achados:  # já vem do mais barato para o mais caro
+            cidade = vigia.nome_cidade(r, "origem")
+            if o["data_ida"] == d.isoformat() and cidade not in vistas:
+                vistas.add(cidade)
+                linhas.append("      " + preco_link(o, r, f"{e(cidade)} {vigia.moeda(o['preco'])}")
+                              + (" (direto)" if o["paradas"] == 0 else "") + (" 🏆" if o is melhor[0] else ""))
+        for r, f in falhas:
+            if f == d:
+                vistas.add(vigia.nome_cidade(r, "origem"))
+                linhas.append(f"      {e(vigia.nome_cidade(r, 'origem'))}: sem preço agora")
+        for r in rotas:
+            if vigia.nome_cidade(r, "origem") not in vistas:
+                linhas.append(f"      {e(vigia.nome_cidade(r, 'origem'))}: só voos longos demais")
+    partes.append("\n".join(linhas))
+    partes.append("💡 Toque no preço e veja a aba <b>Menores preços</b>: agências às vezes vendem mais barato.\n"
+                  f"<i>Buscado em {datetime.now():%d/%m %H:%M}</i>")
+    return "\n\n".join(partes)
+
+
+def rodar(texto, cfg):
+    rotas, datas = entender_pedido(texto, cfg)
+    return montar_mensagem(rotas, datas, *buscar_tudo(rotas, datas))
+
+
+# ---------------------------------------------------------------- varredura (avisa só quando o preço cai)
+
+def quedas(achados, datas, recordes):
+    """[(chave, titulo, opcao, rota, recorde_anterior)]: menor preço de cada dia e menor voo direto do período.
+
+    Chave sem recorde ainda: o preço atual vira o recorde, sem aviso. Acima do `orcamento` da rota (total) não avisa.
+    """
+    if not achados:
+        return []
+    r0 = achados[0][1]
+    grupo = f"{r0['destino']}-{r0.get('adultos', 1)}ad"
+    candidatos = [(f"{grupo}-{d}", vigia.dia_br(d.isoformat()), [t for t in achados if t[0]["data_ida"] == d.isoformat()])
+                  for d in datas]
+    candidatos.append((f"{grupo}-direto-{datas[0]}..{datas[-1]}", "Voo direto", [t for t in achados if t[0]["paradas"] == 0]))
+    saida = []
+    for chave, titulo, lista in candidatos:
+        if not lista:
+            continue
+        o, r = lista[0]  # achados já vem do mais barato para o mais caro
+        antes = recordes.get(chave)
+        if antes is None:
+            recordes[chave] = o["preco"]
+        elif o["preco"] <= antes - QUEDA_MINIMA and o["preco"] <= (r.get("orcamento") or float("inf")):
+            saida.append((chave, titulo, o, r, antes))
+    return saida
+
+
+def montar_aviso(lista):
+    partes = ["🔔 <b>ACHEI MAIS BARATO!</b>"]
+    vistos = set()
+    for _, titulo, o, r, antes in sorted(lista, key=lambda q: q[2]["preco"]):
+        if id(o) in vistos:  # o mais barato do dia também é o direto mais barato
+            continue
+        vistos.add(id(o))
+        nome = "✈️ VOO DIRETO" if titulo == "Voo direto" else f"⬇️ {titulo.upper()}"
+        vende = f"\n      Vende: {html.escape(o['vende'])}" if o.get("vende") else ""
+        partes.append(bloco(nome, o, r) + vende + f"\n      Antes: {vigia.moeda(antes)} · caiu {vigia.moeda(antes - o['preco'])}")
+    partes.append("⚡ Preço bom some rápido. Toque no preço para abrir.\n"
+                  f"<i>Visto em {datetime.now():%d/%m %H:%M}</i>")
+    return "\n\n".join(partes)
+
+
+def vigiar(cfg):
+    """Uma varredura das rotas e datas do config.json."""
+    try:
+        rotas, datas = entender_pedido("", cfg)
+    except ValueError as erro:
+        vigia.log(f"Varredura: {erro}")
+        return
+    tg = cfg.get("alertas", {}).get("telegram") or {}
+    achados, _ = buscar_tudo(rotas, datas)
+    estado = vigia.ler_json(RECORDES, None) or {"recordes": dict(cfg.get("recordes_iniciais") or {})}
+    recordes = estado.setdefault("recordes", {})
+
+    if not achados:
+        estado["falhas"] = estado.get("falhas", 0) + 1
+        vigia.log(f"Varredura sem nenhum preço ({estado['falhas']} seguida(s))")
+        if estado["falhas"] == FALHAS_PARA_AVISAR:
+            vigia.enviar_para_todos(tg, "⚠️ A varredura não está conseguindo ler os preços do Google Voos. "
+                                        "Continuo tentando; até lá, posso não avisar de uma queda.")
+        vigia.salvar_json(RECORDES, estado)
+        return
+
+    estado["falhas"] = 0
+    lista = quedas(achados, datas, recordes)
+    if lista and vigia.enviar_para_todos(tg, montar_aviso(lista)):  # sem envio, o recorde fica e o aviso sai na próxima
+        for chave, _, o, _, _ in lista:
+            recordes[chave] = o["preco"]
+    estado["ultima"] = f"{datetime.now():%Y-%m-%d %H:%M}"
+    vigia.salvar_json(RECORDES, estado)
+    vigia.log(f"Varredura: menor {vigia.moeda(achados[0][0]['preco'])}, {len(lista)} queda(s)")
+
+
+def agencias(cfg, linhas, enviar):
+    """Compara preços lidos no navegador (que incluem agências) com os recordes.
+
+    Cada linha: origem, data (AAAA-MM-DD), preco (total), sai, chega, dias_depois, paradas, minutos, cia e,
+    se confirmado, vende. Sem `enviar` só mostra o que está abaixo do recorde, para conferir antes de avisar.
+    """
+    rotas, datas = entender_pedido("", cfg)
+    por_origem = {r["origem"]: r for r in rotas}
+    validas = {d.isoformat() for d in datas}
+    achados = []
+    for x in linhas:
+        r = por_origem.get(x["origem"])
+        if r is None or x["data"] not in validas:
+            print(f"Ignorado (fora das rotas ou datas): {x['origem']} {x['data']}")
+            continue
+        preco = float(x["preco"])
+        achados.append(({"preco": preco, "por_pessoa": preco / max(1, int(r.get("adultos", 1))),
+                         "data_ida": x["data"], "cia": "", "cia_nome": x.get("cia") or "?",
+                         "sai": x["sai"], "chega": x["chega"], "dias_depois": int(x.get("dias_depois") or 0),
+                         "paradas": int(x["paradas"]), "escalas": [], "duracao": x.get("minutos"),
+                         "vende": x.get("vende")}, {**r, "ida": x["data"]}))
+    achados = [t for t in achados if cabe(*t)]
+    achados.sort(key=lambda t: (t[0]["preco"], t[0].get("duracao") or 0))
+
+    estado = vigia.ler_json(RECORDES, {})
+    recordes = estado.setdefault("recordes", {})
+    lista = quedas(achados, datas, recordes)
+    if not lista:
+        menor = vigia.moeda(achados[0][0]["preco"]) if achados else "nenhum preço"
+        vigia.log(f"Agências: menor {menor}, nada abaixo do recorde")
+        return
+    for _, titulo, o, r, antes in lista:
+        print(f"ABAIXO DO RECORDE | {titulo} | {r['origem']} {o['data_ida']} {o['sai']}-{o['chega']} | "
+              f"{vigia.moeda(o['preco'])} (recorde {vigia.moeda(antes)})")
+    if not enviar:
+        print("Nada foi enviado. Confirme no navegador e rode de novo com --enviar.")
+        return
+    if vigia.enviar_para_todos(cfg.get("alertas", {}).get("telegram") or {}, montar_aviso(lista)):
+        for chave, _, o, _, _ in lista:
+            recordes[chave] = o["preco"]
+        vigia.salvar_json(RECORDES, estado)
+        vigia.log(f"Agências: {len(lista)} queda(s) avisada(s) no Telegram")
+    else:
+        vigia.log("Agências: não consegui enviar o aviso no Telegram")
+
+
+# ---------------------------------------------------------------- Telegram
+
+def api(token, metodo, espera=20, **params):
+    req = urllib.request.Request(f"https://api.telegram.org/bot{token}/{metodo}",
+                                 data=urllib.parse.urlencode(params).encode())
+    with urllib.request.urlopen(req, timeout=espera) as resp:
+        return json.load(resp).get("result")
+
+
+def responder(token, chat, texto, cfg):
+    """Trata uma mensagem de alguém já cadastrado."""
+    m = re.match(r"\s*/?(rodar|rode|roda|buscar|busca)(?:@\w+)?(?:\s+(.*))?$", texto, re.I | re.S)
+    if not m:
+        vigia.enviar_telegram(token, chat, AJUDA)
+        return
+    try:
+        rotas, datas = entender_pedido(m[2] or "", cfg)
+    except ValueError as erro:
+        vigia.enviar_telegram(token, chat, f"⚠️ {html.escape(str(erro))}\n\n{AJUDA}")
+        return
+    n = len(rotas) * len(datas)
+    vigia.log(f"Comando do Telegram: {n} busca(s)")
+    vigia.enviar_telegram(token, chat, f"🔎 Buscando {', '.join(f'{d:%d/%m}' for d in datas)}… "
+                                       f"leva cerca de {max(1, round(n * 6 / 60))} min.")
+    try:
+        msg = montar_mensagem(rotas, datas, *buscar_tudo(rotas, datas))
+    except Exception as erro:
+        vigia.log(f"Comando do Telegram falhou: {type(erro).__name__}: {erro}")
+        msg = "⚠️ A busca falhou. Tente de novo em alguns minutos."
+    vigia.enviar_telegram(token, chat, msg)
+
+
+def desistir(motivo):
+    vigia.log(motivo)  # ligado pelo Windows não há tela: o motivo precisa ficar no registro
+    sys.exit(1)
+
+
+def ouvir():
+    cfg = vigia.ler_json(vigia.CONFIG, {})
+    token = ((cfg.get("alertas", {}).get("telegram") or {}).get("bot_token") or "").strip()
+    if not token:
+        sys.exit("Configure o bot primeiro (bot_token em config.json).")
+    inicio, offset, conflitos, ultimo, fim_ultimo, estranhos = time.time(), 0, 0, None, 0, set()
+    ligado = False
+    while True:
+        try:
+            if not ligado:
+                api(token, "setMyCommands", commands=json.dumps([
+                    {"command": "rodar", "description": "Buscar passagens (ex.: /rodar 06 07 08)"},
+                    {"command": "ajuda", "description": "Como pedir uma busca"}]))
+                ligado = True
+                vigia.log("Ouvindo comandos do Telegram")
+            novas = api(token, "getUpdates", espera=65, offset=offset, timeout=50,
+                        allowed_updates=json.dumps(["message"]))
+            conflitos = 0
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 404):
+                desistir("O Telegram recusou o token do bot.")
+            conflitos += e.code == 409
+            if conflitos >= 5:
+                desistir("Já existe outro programa ouvindo este bot. Feche o outro e tente de novo.")
+            time.sleep(10)
+            continue
+        except Exception:  # sem internet, computador voltando da suspensão...
+            time.sleep(10)
+            continue
+
+        for u in novas or []:
+            offset = u["update_id"] + 1
+            msg = u.get("message") or {}
+            chat, texto = str((msg.get("chat") or {}).get("id", "")), msg.get("text") or ""
+            if not texto or msg.get("date", 0) < inicio - VALIDADE_PEDIDO:
+                continue
+            cfg = vigia.ler_json(vigia.CONFIG, {})  # relê: rotas e pessoas podem ter mudado
+            tg = cfg.get("alertas", {}).get("telegram") or {}
+            if chat not in {str(d["chat_id"]) for d in vigia.destinatarios(tg)}:
+                if chat not in estranhos:
+                    estranhos.add(chat)
+                    vigia.log(f"Mensagem ignorada de um chat não cadastrado: {chat}")
+                continue
+            pedido = (chat, simplificar(texto).strip())
+            if pedido == ultimo and msg["date"] <= fim_ultimo:
+                continue  # o mesmo pedido, repetido enquanto a busca rodava
+            try:
+                responder(token, chat, texto, cfg)
+            except Exception as e:
+                vigia.log(f"Erro ao responder no Telegram: {type(e).__name__}: {e}")
+            ultimo, fim_ultimo = pedido, time.time()
+
+
+def main():
+    for saida in (sys.stdout, sys.stderr):
+        if saida is not None:
+            saida.reconfigure(encoding="utf-8")
+    p = argparse.ArgumentParser(description="Busca de passagens sob demanda")
+    sub = p.add_subparsers(dest="acao", required=True)
+    pr = sub.add_parser("rodar", help="busca agora")
+    pr.add_argument("pedido", nargs="*", help="dias e, se quiser, a cidade (ex.: 06 07 08 natal)")
+    pr.add_argument("--enviar", action="store_true", help="manda o resultado para o Telegram")
+    sub.add_parser("ouvir", help="espera os comandos do Telegram")
+    sub.add_parser("vigiar", help="uma varredura: avisa só se o preço cair")
+    pa = sub.add_parser("agencias", help="compara preços lidos no navegador (JSON na entrada) com o recorde")
+    pa.add_argument("--enviar", action="store_true", help="avisa no Telegram o que estiver abaixo do recorde")
+    a = p.parse_args()
+
+    if a.acao == "ouvir":
+        try:
+            ouvir()
+        except KeyboardInterrupt:
+            print("Parado.")
+        return
+    cfg = vigia.ler_json(vigia.CONFIG, None)
+    if cfg is None:
+        sys.exit("Não achei config.json.")
+    if a.acao == "agencias":
+        agencias(cfg, json.loads(sys.stdin.buffer.read().decode("utf-8-sig")), a.enviar)
+        return
+    if a.acao == "vigiar":
+        vigiar(cfg)
+        return
+    try:
+        msg = rodar(" ".join(a.pedido), cfg)
+    except ValueError as erro:
+        sys.exit(str(erro))
+    print(html.unescape(re.sub(r"<[^>]+>", "", msg)))
+    if a.enviar:
+        ok = vigia.enviar_para_todos(cfg.get("alertas", {}).get("telegram") or {}, msg)
+        print("\nEnviado no Telegram." if ok else "\nNão consegui enviar no Telegram (veja data/vigia.log).")
+
+
+if __name__ == "__main__":
+    main()

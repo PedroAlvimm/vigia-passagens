@@ -2,27 +2,37 @@
 
 Vigia preços de passagens aéreas no Google Voos 24 horas por dia e avisa no **Telegram** (e na tela do computador) quando aparece uma passagem barata.
 
-A cada checagem você recebe um ranking curto com as 3 passagens mais baratas:
+A cada checagem você recebe um resumo em blocos: uma mensagem por grupo de datas e, dentro dela, as 3 passagens mais baratas de cada origem (o preço abre o Google Voos):
 
 ```
-✈️ Top 3 passagens · 2 adultos
+✈️ PASSAGENS PARA RECIFE
+2 adultos · econômica · só ida
 🎯 Meta: R$ 900/pessoa
+Toque no preço para abrir no Google Voos
 
-🥇 R$ 742/pessoa ✅
-São Paulo → Recife · Qui 11/03
-06:10 → 09:25 · direto · LATAM
-Ver no Google Voos
+🟦 10 a 12 de março
+━━━━━━━━━━━━━━━━
 
-🥈 R$ 815/pessoa ✅
-São Paulo → Recife · Qua 10/03
-13:40 → 18:05 · 1 parada · GOL
-Ver no Google Voos
+📍 SÃO PAULO → RECIFE
+🥇 R$ 742 por pessoa · R$ 1.484 para 2 ✅
+      Qui 11/03 · 06:10 · direto · 3h15 · LATAM
+🥈 R$ 815 por pessoa · R$ 1.630 para 2 ✅
+      Qua 10/03 · 13:40 · 1 parada · 4h25 · GOL
+🥉 ...
 
-🥉 R$ 968/pessoa
-Campinas → Recife · Sex 12/03
-07:30 → 10:45 · direto · Azul
-Ver no Google Voos
+📍 CAMPINAS → RECIFE
+🥇 R$ 968 por pessoa · R$ 1.936 para 2
+      Sex 12/03 · 07:30 · direto · 3h15 · Azul
+...
+
+━━━━━━━━━━━━━━━━
+💰 Mais barato: São Paulo · Qui 11/03
+      R$ 742 por pessoa · R$ 1.484 para 2
+✈️ Direto mais barato: São Paulo · Qui 11/03 06:10
+      R$ 742 por pessoa · R$ 1.484 para 2
 ```
+
+Rotas com as mesmas datas e o mesmo destino ficam no mesmo grupo; datas diferentes viram outra mensagem (🟦 Grupo 1, 🟩 Grupo 2…).
 
 Quando o preço fica abaixo da sua meta ou cai de repente, chega um alerta 🚨 na hora.
 
@@ -84,6 +94,8 @@ O instalador cria o ambiente Python (`.venv`), instala as dependências e já ro
 | `classe` | `ECONOMY`, `PREMIUM_ECONOMY`, `BUSINESS` ou `FIRST` |
 | `paradas` | `ANY`, `NON_STOP`, `ONE_STOP` ou `TWO_STOPS` |
 | `adultos` | Número de passageiros |
+| `orcamento` | (opcional) Preço **total** máximo: a varredura não avisa acima dele |
+| `duracao_maxima` | (opcional) Tempo máximo de viagem em minutos, nos comandos e na varredura (ex.: 630 = 10h30) |
 | `preco_alvo` | Meta de preço **total** para todos os passageiros (em reais) |
 
 Em `alertas`:
@@ -117,7 +129,41 @@ Em `alertas`:
 
 No Windows, troque `.venv/bin/python` por `.venv\Scripts\python`.
 
+### Pedir uma busca na hora
+
+Deixe `.venv/bin/python comandos.py ouvir` rodando e mande para o bot no Telegram:
+
+| Mensagem | O que busca |
+|---|---|
+| `/rodar` | Todas as datas do `config.json` |
+| `/rodar 06 07 08` ou `/rodar 06 a 08` | Só esses dias (até 7 por vez) |
+| `/rodar 10/02` | Outro mês |
+| `/rodar natal 07` | Só uma cidade de origem |
+
+- **Ligar junto com o Windows:** `powershell -ExecutionPolicy Bypass -File .\instalar-comando-windows.ps1`. Ele copia o programa para `VigiaPassagens`, na sua pasta de usuário; se mudar as rotas, rode de novo. Para desligar: `Get-ScheduledTask VigiaPassagens* | Stop-ScheduledTask -PassThru | Unregister-ScheduledTask`.
+- **Varredura a cada 30 minutos:** o mesmo instalador liga o `comandos.py vigiar`, que só manda mensagem quando o menor preço de um dia, ou o menor voo direto, fica abaixo do menor já visto (guardado em `data/recordes.json`).
+- **Na nuvem, com o computador desligado:** veja a seção seguinte.
+- O bot só obedece quem está cadastrado no `config.json`.
+- Só um programa pode ouvir o bot por vez. Para usar `--pessoas` ou `--adicionar-pessoa`, pare o `ouvir` antes e peça para a pessoa mandar /start de novo.
+- Pelo terminal: `.venv/bin/python comandos.py rodar 06 07 08` (com `--enviar`, manda também no Telegram).
+- Pelo Claude Code: `/rodar 06 07 08` (skill em `.claude/skills/rodar`).
+
 O histórico de preços fica em `data/historico.json`, o relatório em `data/relatorio.txt` e o registro em `data/vigia.log`.
+
+### Varredura na nuvem (GitHub Actions)
+
+O arquivo `.github/workflows/varredura.yml` roda o `comandos.py vigiar` a cada 30 minutos nos servidores do GitHub. Para ligar, guarde o seu `config.json` como o segredo `CONFIG_JSON` do repositório:
+
+```bash
+gh secret set CONFIG_JSON < config.json
+```
+
+- O repositório pode ser público: as rotas e o token ficam no segredo, o registro da execução só diz se deu certo e os recordes são guardados criptografados.
+- Mudou as rotas? Grave o segredo de novo.
+- `recordes_iniciais` (opcional, no `config.json`) são os recordes da primeira varredura, no formato de `data/recordes.json`.
+- Para não receber avisos repetidos, desligue a do Windows: `Disable-ScheduledTask VigiaPassagensVarredura`.
+- Para parar a da nuvem: `gh workflow disable varredura.yml`.
+- O `/rodar` do Telegram continua precisando do computador ligado.
 
 ## Levar para outro computador
 
