@@ -95,7 +95,7 @@ def datas_ida(r):
 
 def moeda(valor, codigo="BRL"):
     from search_utils import currency_symbol
-    texto = f"{valor:,.0f}".replace(",", ".")
+    texto = f"{int(valor + 0.5):,}".replace(",", ".")
     return f"{currency_symbol(codigo)} {texto}"
 
 
