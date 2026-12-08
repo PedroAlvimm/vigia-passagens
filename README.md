@@ -94,7 +94,7 @@ O instalador cria o ambiente Python (`.venv`), instala as dependências e já ro
 | `classe` | `ECONOMY`, `PREMIUM_ECONOMY`, `BUSINESS` ou `FIRST` |
 | `paradas` | `ANY`, `NON_STOP`, `ONE_STOP` ou `TWO_STOPS` |
 | `adultos` | Número de passageiros |
-| `orcamento` | (opcional) Preço **total** máximo: a varredura não avisa acima dele |
+| `orcamento` | (opcional) Preço **total** máximo: a varredura não avisa acima dele e avisa toda passagem nova, direta ou com 1 parada, até esse valor |
 | `duracao_maxima` | (opcional) Tempo máximo de viagem em minutos, nos comandos e na varredura (ex.: 630 = 10h30) |
 | `preco_alvo` | Meta de preço **total** para todos os passageiros (em reais) |
 
@@ -141,14 +141,33 @@ Deixe `.venv/bin/python comandos.py ouvir` rodando e mande para o bot no Telegra
 | `/rodar natal 07` | Só uma cidade de origem |
 
 - **Ligar junto com o Windows:** `powershell -ExecutionPolicy Bypass -File .\instalar-comando-windows.ps1`. Ele copia o programa para `VigiaPassagens`, na sua pasta de usuário; se mudar as rotas, rode de novo. Para desligar: `Get-ScheduledTask VigiaPassagens* | Stop-ScheduledTask -PassThru | Unregister-ScheduledTask`.
-- **Varredura a cada 30 minutos:** o mesmo instalador liga o `comandos.py vigiar`, que só manda mensagem quando o menor preço de um dia, ou o menor voo direto, fica abaixo do menor já visto (guardado em `data/recordes.json`).
-- **Na nuvem, com o computador desligado:** veja a seção seguinte.
+- **Varredura a cada 30 minutos:** o mesmo instalador liga o `comandos.py vigiar`, que só manda mensagem quando o menor preço de um dia, ou o menor voo direto, fica abaixo do menor já visto (guardado em `data/recordes.json`), ou quando aparece passagem nova dentro do `orcamento`.
+- **No Mac:** veja "Tudo no Mac", abaixo.
+- **Na nuvem, com o computador desligado:** veja "Varredura na nuvem", abaixo.
 - O bot só obedece quem está cadastrado no `config.json`.
 - Só um programa pode ouvir o bot por vez. Para usar `--pessoas` ou `--adicionar-pessoa`, pare o `ouvir` antes e peça para a pessoa mandar /start de novo.
 - Pelo terminal: `.venv/bin/python comandos.py rodar 06 07 08` (com `--enviar`, manda também no Telegram).
 - Pelo Claude Code: `/rodar 06 07 08` (skill em `.claude/skills/rodar`).
 
 O histórico de preços fica em `data/historico.json`, o relatório em `data/relatorio.txt` e o registro em `data/vigia.log`.
+
+### Tudo no Mac
+
+Não precisa de senha de administrador, de Git nem de Python instalado.
+
+1. Copie o `config.json` do outro computador para a pasta **Downloads** do Mac. Ele tem o token do bot: use um pendrive ou mande só para você, e apague a cópia depois.
+2. No Terminal do Mac:
+
+   ```bash
+   curl -L https://github.com/PedroAlvimm/vigia-passagens/archive/refs/heads/main.tar.gz | tar xz -C ~ && ~/vigia-passagens-main/instalar-comando-mac.sh
+   ```
+
+Isso liga a varredura de 30 em 30 minutos e o `/rodar` do Telegram. O programa fica em `~/VigiaPassagens`.
+
+- **Um computador por vez:** desligue o outro (ou a tarefa dele), senão os avisos chegam em dobro e os dois disputam o `/rodar`. Para deixar os dois ligados, use `instalar-comando-mac.sh --so-busca` no Mac.
+- **Agências:** abra a pasta `vigia-passagens-main` no app do Claude do Mac e peça "agende a skill agencias a cada 2 horas".
+- **O Mac não pode dormir:** parado ele fica acordado sozinho, mas fechar a tampa faz dormir. Deixe na tomada.
+- **Desligar:** `~/vigia-passagens-main/instalar-comando-mac.sh --desligar`.
 
 ### Varredura na nuvem (GitHub Actions)
 
