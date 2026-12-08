@@ -9,7 +9,7 @@ on:
     - cron: "13,43 * * * *"
   workflow_dispatch:
   push:
-    paths: [".github/workflows/varredura.yml", "requirements.txt", "search_utils.py"]
+    paths: [".github/workflows/varredura.yml", "requirements.txt", "search_utils.py", "instalar-comando-mac.sh"]
 
 permissions:
   contents: read
@@ -40,6 +40,35 @@ jobs:
           cp config.exemplo.json config.json
           python comandos.py rodar | tee saida.txt
           grep -q "MAIS BARATO" saida.txt
+
+  # Instala num Mac de verdade, com as rotas de exemplo, e espera a primeira busca.
+  teste-mac:
+    if: github.event_name == 'push'
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Instalar
+        run: |
+          mkdir -p ~/Downloads
+          cp config.exemplo.json ~/Downloads/config.json
+          ./instalar-comando-mac.sh
+      - name: Primeira busca
+        run: |
+          for _ in $(seq 30); do
+            if grep -q "Varredura: menor" ~/VigiaPassagens/data/vigia.log 2> /dev/null; then break; fi
+            sleep 10
+          done
+          cat ~/VigiaPassagens/data/*.log
+          launchctl list | grep vigia-passagens
+          grep -q "Varredura: menor" ~/VigiaPassagens/data/vigia.log
+          grep -q "recusou o token" ~/VigiaPassagens/data/vigia.log  # o exemplo não tem bot: prova que o Telegram respondeu
+      - name: Desligar
+        run: |
+          ./instalar-comando-mac.sh --desligar
+          if launchctl list | grep vigia-passagens; then exit 1; fi
 
   varredura:
     if: github.event_name != 'push'

@@ -6,7 +6,8 @@ Uso:
     python comandos.py rodar 06 07 08 --enviar   # busca e também manda para o Telegram
     python comandos.py ouvir                     # fica esperando os comandos do Telegram
     python comandos.py agencias [--enviar] < precos.json   # compara preços lidos no navegador com o recorde
-    python comandos.py vigiar                    # uma varredura: avisa só se achar preço menor que o recorde
+    python comandos.py paginas                   # links do Google Voos para ler os preços no navegador
+    python comandos.py vigiar                    # uma varredura: avisa preço menor que o recorde e passagem nova no orçamento
 
 As cidades, os passageiros e o destino vêm do config.json. Sem dias, usa as datas das rotas.
 Só quem está cadastrado no config.json consegue dar comandos ao bot.
@@ -32,6 +33,8 @@ VALIDADE_PEDIDO = 120    # segundos: pedidos mais velhos que isso, ao ligar, sã
 RECORDES = os.path.join(vigia.DADOS, "recordes.json")  # menor preço já visto por dia e o menor direto
 QUEDA_MINIMA = 10        # reais no total: diferença menor que isso não vira aviso
 FALHAS_PARA_AVISAR = 3   # varreduras seguidas sem nenhum preço
+PARADAS_NOVAS = 1        # passagem nova com mais paradas que isso não vira aviso
+HORAS_SUMIDA = 12        # passagem que some por esse tempo e volta conta como nova
 
 AJUDA = ("✈️ <b>Como pedir uma busca</b>\n\n"
          "/rodar\n      todas as datas configuradas\n"
@@ -246,8 +249,38 @@ def quedas(achados, datas, recordes):
     return saida
 
 
-def montar_aviso(lista):
-    partes = ["🔔 <b>ACHEI MAIS BARATO!</b>"]
+def novas(achados, vistos):
+    """[(chave, opcao, rota)]: passagens dentro do `orcamento` e com poucas paradas que ainda não foram avisadas.
+
+    `vistos` guarda, por voo, o preço avisado e quando ele apareceu pela última vez. O voo volta a contar como novo
+    se ficar mais barato que o avisado ou se passar HORAS_SUMIDA sem aparecer.
+    """
+    agora = datetime.now()
+    saida, chaves = [], set()
+    for o, r in achados:
+        if not r.get("orcamento") or o["preco"] > r["orcamento"] or o["paradas"] > PARADAS_NOVAS:
+            continue
+        chave = f"{r['origem']}-{r['destino']}-{o['data_ida']}-{o['sai']}-{o['chega']}-{o['paradas']}"
+        if chave in chaves:  # achados já vem do mais barato para o mais caro
+            continue
+        chaves.add(chave)
+        v = vistos.get(chave)
+        if (v and o["preco"] > v["preco"] - QUEDA_MINIMA
+                and agora - datetime.fromisoformat(v["visto"]) < timedelta(hours=HORAS_SUMIDA)):
+            v["visto"] = agora.isoformat(timespec="seconds")
+        else:
+            saida.append((chave, o, r))
+    return saida
+
+
+def anotar_vistas(lista_novas, vistos):
+    for chave, o, _ in lista_novas:
+        vistos[chave] = {"preco": o["preco"], "visto": datetime.now().isoformat(timespec="seconds")}
+
+
+def montar_aviso(lista, lista_novas=()):
+    limite = next((vigia.moeda(r["orcamento"]) for _, _, r in lista_novas), "")
+    partes = ["🔔 <b>ACHEI MAIS BARATO!</b>" if lista else f"🆕 <b>PASSAGEM NOVA ATÉ {limite}</b>"]
     vistos = set()
     for _, titulo, o, r, antes in sorted(lista, key=lambda q: q[2]["preco"]):
         if id(o) in vistos:  # o mais barato do dia também é o direto mais barato
@@ -256,6 +289,10 @@ def montar_aviso(lista):
         nome = "✈️ VOO DIRETO" if titulo == "Voo direto" else f"⬇️ {titulo.upper()}"
         vende = f"\n      Vende: {html.escape(o['vende'])}" if o.get("vende") else ""
         partes.append(bloco(nome, o, r) + vende + f"\n      Antes: {vigia.moeda(antes)} · caiu {vigia.moeda(antes - o['preco'])}")
+    for _, o, r in lista_novas:
+        if id(o) not in vistos:
+            vende = f"\n      Vende: {html.escape(o['vende'])}" if o.get("vende") else ""
+            partes.append(bloco(f"🆕 {vigia.dia_br(o['data_ida']).upper()}", o, r) + vende)
     partes.append("⚡ Preço bom some rápido. Toque no preço para abrir.\n"
                   f"<i>Visto em {datetime.now():%d/%m %H:%M}</i>")
     return "\n\n".join(partes)
@@ -283,20 +320,33 @@ def vigiar(cfg):
         return
 
     estado["falhas"] = 0
-    lista = quedas(achados, datas, recordes)
-    if lista and vigia.enviar_para_todos(tg, montar_aviso(lista)):  # sem envio, o recorde fica e o aviso sai na próxima
+    lista, vistos = quedas(achados, datas, recordes), estado.setdefault("vistos", {})
+    lista_novas = novas(achados, vistos)
+    # sem envio, nada é anotado e o aviso sai na próxima
+    if (lista or lista_novas) and vigia.enviar_para_todos(tg, montar_aviso(lista, lista_novas)):
         for chave, _, o, _, _ in lista:
             recordes[chave] = o["preco"]
+        anotar_vistas(lista_novas, vistos)
     estado["ultima"] = f"{datetime.now():%Y-%m-%d %H:%M}"
     vigia.salvar_json(RECORDES, estado)
-    vigia.log(f"Varredura: menor {vigia.moeda(achados[0][0]['preco'])}, {len(lista)} queda(s)")
+    vigia.log(f"Varredura: menor {vigia.moeda(achados[0][0]['preco'])}, {len(lista)} queda(s), {len(lista_novas)} nova(s)")
+
+
+def paginas(cfg):
+    """Páginas do Google Voos das rotas e datas do config.json, com os limites para filtrar os voos."""
+    rotas, datas = entender_pedido("", cfg)
+    return {"limite_minutos": max((r.get("duracao_maxima") or 9999) for r in rotas),
+            "orcamento": max((r.get("orcamento") or 0) for r in rotas),
+            "paginas": [{"origem": r["origem"], "data": d.isoformat(),
+                         "link": vigia.link_google_flights({**r, "ida": d.isoformat()}, d.isoformat())}
+                        for d in datas for r in rotas]}
 
 
 def agencias(cfg, linhas, enviar):
-    """Compara preços lidos no navegador (que incluem agências) com os recordes.
+    """Compara preços lidos no navegador (que incluem agências) com os recordes e com as passagens já avisadas.
 
     Cada linha: origem, data (AAAA-MM-DD), preco (total), sai, chega, dias_depois, paradas, minutos, cia e,
-    se confirmado, vende. Sem `enviar` só mostra o que está abaixo do recorde, para conferir antes de avisar.
+    se confirmado, vende. Sem `enviar` só mostra o que merece aviso, para conferir antes.
     """
     rotas, datas = entender_pedido("", cfg)
     por_origem = {r["origem"]: r for r in rotas}
@@ -318,22 +368,27 @@ def agencias(cfg, linhas, enviar):
 
     estado = vigia.ler_json(RECORDES, {})
     recordes = estado.setdefault("recordes", {})
-    lista = quedas(achados, datas, recordes)
-    if not lista:
+    lista, vistos = quedas(achados, datas, recordes), estado.setdefault("vistos", {})
+    lista_novas = novas(achados, vistos)
+    vigia.salvar_json(RECORDES, estado)  # as que continuam à venda
+    if not lista and not lista_novas:
         menor = vigia.moeda(achados[0][0]["preco"]) if achados else "nenhum preço"
-        vigia.log(f"Agências: menor {menor}, nada abaixo do recorde")
+        vigia.log(f"Agências: menor {menor}, nada abaixo do recorde nem passagem nova")
         return
     for _, titulo, o, r, antes in lista:
         print(f"ABAIXO DO RECORDE | {titulo} | {r['origem']} {o['data_ida']} {o['sai']}-{o['chega']} | "
               f"{vigia.moeda(o['preco'])} (recorde {vigia.moeda(antes)})")
+    for _, o, r in lista_novas:
+        print(f"PASSAGEM NOVA | {r['origem']} {o['data_ida']} {o['sai']}-{o['chega']} | {vigia.moeda(o['preco'])}")
     if not enviar:
         print("Nada foi enviado. Confirme no navegador e rode de novo com --enviar.")
         return
-    if vigia.enviar_para_todos(cfg.get("alertas", {}).get("telegram") or {}, montar_aviso(lista)):
+    if vigia.enviar_para_todos(cfg.get("alertas", {}).get("telegram") or {}, montar_aviso(lista, lista_novas)):
         for chave, _, o, _, _ in lista:
             recordes[chave] = o["preco"]
+        anotar_vistas(lista_novas, vistos)
         vigia.salvar_json(RECORDES, estado)
-        vigia.log(f"Agências: {len(lista)} queda(s) avisada(s) no Telegram")
+        vigia.log(f"Agências: {len(lista)} queda(s) e {len(lista_novas)} passagem(ns) nova(s) avisada(s) no Telegram")
     else:
         vigia.log("Agências: não consegui enviar o aviso no Telegram")
 
@@ -439,6 +494,7 @@ def main():
     pr.add_argument("--enviar", action="store_true", help="manda o resultado para o Telegram")
     sub.add_parser("ouvir", help="espera os comandos do Telegram")
     sub.add_parser("vigiar", help="uma varredura: avisa só se o preço cair")
+    sub.add_parser("paginas", help="links do Google Voos para ler os preços no navegador")
     pa = sub.add_parser("agencias", help="compara preços lidos no navegador (JSON na entrada) com o recorde")
     pa.add_argument("--enviar", action="store_true", help="avisa no Telegram o que estiver abaixo do recorde")
     a = p.parse_args()
@@ -459,6 +515,9 @@ def main():
         vigiar(cfg)
         return
     try:
+        if a.acao == "paginas":
+            print(json.dumps(paginas(cfg), ensure_ascii=False, indent=1))
+            return
         msg = rodar(" ".join(a.pedido), cfg)
     except ValueError as erro:
         sys.exit(str(erro))
