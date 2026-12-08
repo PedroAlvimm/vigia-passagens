@@ -214,6 +214,7 @@ def buscar(r, data_ida):
             "paradas": ida.stops,
             "escalas": escalas,
             "duracao": ida.duration,
+            "conta_propria": any(getattr(v, "self_transfer", None) for v in (ida, volta)),
         })
     opcoes.sort(key=lambda o: (o["preco"], o["duracao"] or 0))
     return opcoes, cod_moeda
