@@ -6,7 +6,7 @@ name: Varredura
 
 on:
   schedule:
-    - cron: "13,43 * * * *"
+    - cron: "7,37 * * * *"
   workflow_dispatch:
   push:
     paths: [".github/workflows/varredura.yml", "requirements.txt", "search_utils.py", "instalar-comando-mac.sh"]
